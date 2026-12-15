@@ -1,0 +1,15 @@
+{
+  "name": "ssb-mobile",
+  "version": "3.0.0",
+  "private": true,
+  "description": "SSB MOBILE: frontend statis + API Vercel + database Supabase",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "exceljs": "^4.4.0"
+  }
+}
