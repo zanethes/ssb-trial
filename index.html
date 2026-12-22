@@ -314,7 +314,7 @@ function toast(msg, kind) {
 }
 var busy = 0;
 function setBusy(d) { busy += d; $('#bar').classList.toggle('on', busy > 0); }
-function call(action, payload) {
+function callRaw(action, payload, rid) {
   if (S.me && S.me.role !== 'EMPLOYEE' && !can() && WRITE_CALLS.indexOf(action) >= 0) return Promise.reject(new Error('Akun Direktur hanya dapat melihat data, tidak dapat mengubah.'));
   var url = (window.SSB_CONFIG && window.SSB_CONFIG.API_URL) || '';
   if (!url || /GANTI/.test(url)) return Promise.reject(new Error('Alamat server belum diatur. Isi API_URL di config.js.'));
@@ -322,7 +322,7 @@ function call(action, payload) {
   var ctl = new AbortController(), tm = setTimeout(function () { ctl.abort(); }, 90000);
   // text/plain = "simple request": tidak memicu preflight CORS (Apps Script tidak mendukung OPTIONS)
   return fetch(url, { method: 'POST', redirect: 'follow', signal: ctl.signal, headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ token: S.token || '', action: action, p: payload || {} }) })
+    body: JSON.stringify({ token: S.token || '', action: action, rid: rid, p: payload || {} }) })
     .then(function (resp) { return resp.text(); })
     .then(function (t) {
       var r; try { r = JSON.parse(t); } catch (e) { throw new Error('Server tidak memberi jawaban yang valid. Coba lagi sebentar lagi; jika berulang, hubungi Admin.'); }
@@ -331,8 +331,26 @@ function call(action, payload) {
       if (msg === 'SESSION_EXPIRED') { logout(true); throw new Error('Sesi berakhir, silakan login lagi.'); }
       throw new Error(msg);
     })
-    .catch(function (e) { if (e && e.name === 'AbortError') throw new Error('Server terlalu lama menjawab. Coba lagi.'); if (e instanceof TypeError) throw new Error('Gagal terhubung ke server. Periksa koneksi internet.'); throw e; })
+    .catch(function (e) { var ne; if (e && e.name === 'AbortError') ne = new Error('Server terlalu lama menjawab. Coba lagi.'); else if (e instanceof TypeError) ne = new Error('Gagal terhubung ke server. Periksa koneksi internet.'); if (ne) { ne.net = true; throw ne; } throw e; })
     .then(function (v) { clearTimeout(tm); setBusy(-1); return v; }, function (e) { clearTimeout(tm); setBusy(-1); throw e; });
+}
+/* Anti-dobel: (1) permintaan identik yang sedang berjalan digabung jadi satu; (2) tiap permintaan membawa ID unik (rid) dan, saat koneksi putus, dikirim ulang
+   dengan rid yang SAMA — server hanya memproses sekali dan mengembalikan hasil yang sama. */
+var INFLIGHT = {};
+function newRid() { var a = ''; try { var u = new Uint8Array(12); crypto.getRandomValues(u); for (var i = 0; i < u.length; i++) a += ('0' + u[i].toString(16)).slice(-2); } catch (e) { a = String(Math.random()).slice(2) + String(Math.random()).slice(2); } return 'r' + Date.now().toString(36) + a; }
+function call(action, payload) {
+  var key = action + '|' + JSON.stringify(payload || {});
+  if (INFLIGHT[key]) return INFLIGHT[key];
+  var rid = newRid(), tries = 0;
+  function attempt() {
+    return callRaw(action, payload, rid).catch(function (e) {
+      if (e && e.net && ++tries <= 2) return new Promise(function (r) { setTimeout(r, 1500 * tries); }).then(attempt);
+      throw e;
+    });
+  }
+  var pr = attempt().then(function (v) { delete INFLIGHT[key]; return v; }, function (e) { delete INFLIGHT[key]; throw e; });
+  INFLIGHT[key] = pr;
+  return pr;
 }
 function badge(st) {
   var m = { IZIN: 'blue', SAKIT: 'warn', LAINNYA: 'gray', DL: 'ok', HADIR: 'ok', TERLAMBAT: 'warn', DI_LUAR_AREA: 'blue', TIDAK_LENGKAP: 'bad', VOID: 'gray', TERCATAT: 'ok', AKTIF: 'ok', NONAKTIF: 'gray', BELUM_ABSEN: 'gray', MENUNGGU: 'bad', DIBATALKAN: 'gray', DITERIMA: 'warn', DITOLAK: 'gray' };
@@ -607,11 +625,11 @@ function empShell() {
 
 /* ================= SHELL ADMIN ================= */
 // [kunci, judul, kelompok hak akses yang dibutuhkan] — menu yang tak berhak disembunyikan (server tetap memeriksa)
-var ADM_TABS = [['dash', 'Dashboard', 'chart'], ['emp', 'Data Karyawan', 'users'], ['att', 'Absensi', 'clip'], ['ot', 'Lembur & SPL', 'clock'], ['leave', 'Izin / Sakit', 'doc'], ['rep', 'Laporan Bulanan', 'file'], ['pay', 'Payroll', 'money'], ['grade', 'Gaji per Unit Kerja', 'layers'], ['loc', 'Unit Kerja', 'pin'], ['shift', 'Shift Kerja', 'stack'], ['hol', 'Hari Libur', 'cal'], ['set', 'Pengaturan', 'gear'], ['audit', 'Audit Log', 'shield'], ['staff', 'Akun Staff', 'key'], ['prof', 'Profil', 'user']];
+var ADM_TABS = [['dash', 'Dashboard', 'chart'], ['emp', 'Data Karyawan', 'users'], ['att', 'Absensi', 'clip'], ['ot', 'Lembur & SPL', 'clock'], ['leave', 'Izin / Sakit', 'doc'], ['rep', 'Laporan Bulanan', 'file'], ['pay', 'Payroll', 'money'], ['grade', 'Gaji per Unit Kerja', 'layers'], ['loc', 'Unit Kerja', 'pin'], ['shift', 'Shift Kerja', 'stack'], ['hol', 'Hari Libur', 'cal'], ['set', 'Pengaturan', 'gear'], ['audit', 'Audit Log', 'shield'], ['backup', 'Backup & Restore', 'file'], ['staff', 'Akun Staff', 'key'], ['prof', 'Profil', 'user']];
 // can() = boleh MENGEDIT (Admin). Direktur hanya melihat; server tetap menolak aksi tulis.
 function can() { var p = (S.me && S.me.perms) || []; return p.indexOf('edit') >= 0; }
-var WRITE_ACTS = ['locBulk', 'attManual', 'attFix', 'attVoid', 'lateWaive', 'splAiTest', 'otAccept', 'otReject', 'otVoid', 'empNew', 'empImport', 'empEdit', 'empToggle', 'empReset', 'locNew', 'locEdit', 'locDel', 'shiftToggle', 'shiftNew', 'shiftEdit', 'shiftDel', 'holNew', 'holDel', 'gradeNew', 'gradeEdit', 'gradeDel', 'payGen', 'payAdj', 'tierAdd', 'tierDel', 'staffNew', 'staffEdit', 'staffReset', 'staffToggle', 'leaveNew', 'leaveVoid', 'kopOpen', 'kopClear'];
-var WRITE_CALLS = ['locationBulkCoords', 'employeeSave', 'employeeToggle', 'employeeReset', 'employeeImport', 'attendanceCorrect', 'attendanceVoid', 'attendanceLateWaive', 'splAiTest', 'overtimeVoid', 'overtimeDecide', 'locationSave', 'locationDelete', 'shiftSave', 'shiftDelete', 'settingsSave', 'holidaySave', 'holidayDelete', 'gradeSave', 'gradeDelete', 'payrollGenerate', 'adjustmentSave', 'adjustmentDelete', 'staffSave', 'staffToggle', 'staffReset', 'leaveSave', 'leaveVoid', 'koperasiImport', 'koperasiClear'];
+var WRITE_ACTS = ['otBulkAccept', 'otBulkReject', 'otBulkVoid', 'locBulk', 'attManual', 'attFix', 'attVoid', 'lateWaive', 'splAiTest', 'otAccept', 'otReject', 'otVoid', 'empNew', 'empImport', 'empEdit', 'empToggle', 'empReset', 'locNew', 'locEdit', 'locDel', 'shiftToggle', 'shiftNew', 'shiftEdit', 'shiftDel', 'holNew', 'holDel', 'gradeNew', 'gradeEdit', 'gradeDel', 'payGen', 'payAdj', 'tierAdd', 'tierDel', 'staffNew', 'staffEdit', 'staffReset', 'staffToggle', 'leaveNew', 'leaveVoid', 'kopOpen', 'kopClear'];
+var WRITE_CALLS = ['absenceSet', 'overtimeBulk', 'locationBulkCoords', 'employeeSave', 'employeeToggle', 'employeeReset', 'employeeImport', 'attendanceCorrect', 'attendanceVoid', 'attendanceLateWaive', 'splAiTest', 'overtimeVoid', 'overtimeDecide', 'locationSave', 'locationDelete', 'shiftSave', 'shiftDelete', 'settingsSave', 'holidaySave', 'holidayDelete', 'gradeSave', 'gradeDelete', 'payrollGenerate', 'adjustmentSave', 'adjustmentDelete', 'staffSave', 'staffToggle', 'staffReset', 'leaveSave', 'leaveVoid', 'koperasiImport', 'koperasiClear'];
 function applyReadOnlyMode() {
   var ro = S.me && S.me.role !== 'EMPLOYEE' && !can();
   document.body.classList.toggle('ro', !!ro);
@@ -628,7 +646,7 @@ function applyReadOnlyMode() {
 function adminShell() {
   var panel = 'Panel ' + (S.me.roleLabel || 'Admin');
   $('#app').innerHTML = '<div class="adm"><aside class="side" id="side">' + logoHtml(panel) +
-    ADM_TABS.map(function (t) { return '<button data-go="' + t[0] + '">' + ic(t[2]) + '<span>' + t[1] + '</span></button>'; }).join('') +
+    ADM_TABS.filter(function (t) { return t[0] !== 'backup' || can(); }).map(function (t) { return '<button data-go="' + t[0] + '">' + ic(t[2]) + '<span>' + t[1] + '</span></button>'; }).join('') +
     '<button id="lo" style="margin-top:12px;color:#fca5a5">' + ic('logout') + '<span>Keluar</span></button></aside>' +
     '<div class="main"><div class="mtop"><button id="mb">☰</button><b>SSB MOBILE · ' + esc(S.me.roleLabel || 'Admin') + '</b></div><div class="content" id="content"></div></div></div>';
   $('#lo').onclick = function () { logout(); };
@@ -1540,7 +1558,7 @@ function loadOt() {
   var p = filterParams(OT); p.all = true;
   return call('overtimeList', p).then(function (r) {
     OT.rows = r.rows;
-    $('#ol').innerHTML = table(['Waktu Lembur', 'Waktu Input', 'ID', 'Nama', 'Unit Kerja', 'Mulai', 'Selesai', '#Jam', 'Uraian', 'Status', 'Catatan SPL', 'Aksi'], r.rows.map(function (o) {
+    $('#ol').innerHTML = (can() ? otBulkBar() : '') + table(['Waktu Lembur', 'Waktu Input', 'ID', 'Nama', 'Unit Kerja', 'Mulai', 'Selesai', '#Jam', 'Uraian', 'Status', 'Catatan SPL', 'Aksi'], r.rows.map(function (o) {
       var red = (o.lateSpl || o.isDouble || o.splAiLevel === 'MERAH') && !o.isVoid && o.status !== 'DITERIMA' && o.status !== 'DITOLAK';
       var dblNote = o.isDouble ? '<b style="color:var(--bad)">DOUBLE</b> — ' + o.doubleCount + ' input di hari lembur yang sama<br>' : '';
       var voidNote = o.isVoid ? 'Dibatalkan' + (o.voidReason ? ': ' + esc(o.voidReason) : '') + '<br>' : '';
@@ -1553,9 +1571,56 @@ function loadOt() {
         if (o.status !== 'DITOLAK') acts += '<button class="btn sm red" data-act="otReject" data-id="' + esc(o.id) + '">Tolak</button> ';
       }
       if (can('otEdit') && !o.isVoid) acts += '<button class="btn ghost sm" data-act="otVoid" data-id="' + esc(o.id) + '">Batalkan</button>';
-      return '<tr' + (red ? ' class="late"' : '') + '><td>' + esc(fmtDate(o.date)) + '</td><td>' + esc(fmtDateTime(o.createdAt)) + '</td><td>' + esc(o.employeeId) + '</td><td>' + esc(o.employeeName) + '</td><td>' + esc(o.department) + '</td><td>' + esc(o.startTime) + '</td><td>' + esc(o.endTime) + '</td><td class="num">' + o.durationHours + (o.requestedHours > o.durationHours ? '<br><span class="muted sm" title="Jam yang diinput pegawai melebihi batas; yang dihitung hanya batas maksimal">input ' + o.requestedHours + ' jam</span>' : '') + '</td><td class="wrapc">' + esc(o.description) + '</td><td>' + badge(o.status) + '</td><td class="wrapc sm">' + note + '</td><td>' + acts + '</td></tr>';
+      return '<tr' + (red ? ' class="late"' : '') + '><td>' + (can() && !o.isVoid ? '<input type="checkbox" class="otck" data-id="' + esc(o.id) + '" aria-label="Pilih"> ' : '') + esc(fmtDate(o.date)) + '</td><td>' + esc(fmtDateTime(o.createdAt)) + '</td><td>' + esc(o.employeeId) + '</td><td>' + esc(o.employeeName) + '</td><td>' + esc(o.department) + '</td><td>' + esc(o.startTime) + '</td><td>' + esc(o.endTime) + '</td><td class="num">' + o.durationHours + (o.requestedHours > o.durationHours ? '<br><span class="muted sm" title="Jam yang diinput pegawai melebihi batas; yang dihitung hanya batas maksimal">input ' + o.requestedHours + ' jam</span>' : '') + '</td><td class="wrapc">' + esc(o.description) + '</td><td>' + badge(o.status) + '</td><td class="wrapc sm">' + note + '</td><td>' + acts + '</td></tr>';
     }), 'Tidak ada data lembur pada filter ini.') + countNote(r.total);
+    otBulkSync();
   });
+}
+
+/* ---- Ceklis keputusan massal SPL ---- */
+function otNeedsDecision(o) { return !o.isVoid && (o.lateSpl || o.isDouble || o.splAiLevel === 'MERAH') && o.status !== 'DITERIMA' && o.status !== 'DITOLAK'; }
+function otBulkBar() {
+  return '<div class="card" id="otbar" style="position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px">' +
+    '<label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="otall"> <span>Pilih semua yang tampil</span></label>' +
+    '<button class="btn ghost sm" data-act="otPickPending">Pilih yang menunggu keputusan</button>' +
+    '<b id="otcnt" style="margin-left:auto">0 dipilih</b>' +
+    '<button class="btn sm" style="background:var(--ok)" data-act="otBulkAccept" disabled>Terima</button>' +
+    '<button class="btn sm red" data-act="otBulkReject" disabled>Tolak</button>' +
+    '<button class="btn ghost sm" data-act="otBulkVoid" disabled>Batalkan</button></div>';
+}
+function otChecked() { return [].slice.call(document.querySelectorAll('#ol .otck:checked')).map(function (c) { return c.getAttribute('data-id'); }); }
+function otRow(id) { return (OT.rows || []).filter(function (o) { return o.id === id; })[0]; }
+function otBulkSync() {
+  var n = otChecked().length, c = document.getElementById('otcnt'); if (!c) return;
+  c.textContent = n + ' dipilih';
+  [].forEach.call(document.querySelectorAll('#otbar [data-act^=otBulk]'), function (b) { b.disabled = !n; });
+}
+function otVisibleBoxes() { return [].slice.call(document.querySelectorAll('#ol .otck')).filter(function (c) { var tr = c.closest('tr'); return tr && tr.style.display !== 'none'; }); }
+document.addEventListener('change', function (e) {
+  var t = e.target; if (!t || !t.closest || !t.closest('#ol, #otbar')) return;
+  if (t.id === 'otall') otVisibleBoxes().forEach(function (c) { c.checked = t.checked; });
+  otBulkSync();
+});
+function otBulkRun(decision, title, text, needReason, okLabel) {
+  var ids = otChecked();
+  if (decision !== 'BATAL') {
+    var elig = ids.filter(function (id) { var o = otRow(id); return o && (o.lateSpl || o.isDouble || o.splAiLevel === 'MERAH') && !o.isVoid; });
+    if (!elig.length) return toast('Tidak ada data terpilih yang menunggu keputusan (hanya SPL terlambat / double / tidak sesuai).', 'err');
+    if (elig.length < ids.length) text += ' (' + (ids.length - elig.length) + ' data terpilih dilewati karena bukan SPL yang perlu keputusan.)';
+    ids = elig;
+  }
+  modal({ title: title + ' (' + ids.length + ' data)', submit: okLabel, cancel: 'Batal', danger: needReason,
+    body: '<div class="note' + (needReason ? '' : ' o') + '">' + esc(text) + '</div><div class="fg"><label>' + (needReason ? 'Alasan (wajib)' : 'Catatan (opsional)') + '</label><input class="in" name="note"' + (needReason ? ' required' : '') + '></div>',
+    onSubmit: function (f) {
+      var parts = [], res = { done: 0, failed: [] };
+      for (var i = 0; i < ids.length; i += 50) parts.push(ids.slice(i, i + 50));
+      return parts.reduce(function (pr, pt) {
+        return pr.then(function () { return call('overtimeBulk', { ids: pt, decision: decision, note: f.note }).then(function (r) { res.done += r.done; res.failed = res.failed.concat(r.failed); res.msg = r.message; }); });
+      }, Promise.resolve()).then(function () {
+        toast(res.done + ' data diproses' + (res.failed.length ? ', ' + res.failed.length + ' dilewati.' : '.'), res.done ? 'ok' : 'err');
+        loadOt();
+      });
+    } });
 }
 
 /* ---- Laporan ---- */
@@ -1721,8 +1786,8 @@ var LV = { startDate: '', endDate: '', workLocationId: 'ALL', status: 'ALL', sea
 PA.leave = function () {
   return needMeta().then(function (m) {
     if (!LV.startDate) { var b = monthBounds(); LV.startDate = b[0]; LV.endDate = b[1]; }
-    $('#content').innerHTML = head('Izin / Sakit', '<button class="btn or" data-act="leaveNew">+ Catat Izin</button>') +
-      '<div class="note">Tidak ada jatah cuti. Izin/sakit/tidak masuk hanya dicatat beserta alasannya; hari tersebut <b>tetap dipotong gaji pokok per hari kerja</b> pada payroll.</div>' +
+    $('#content').innerHTML = head('Izin / Sakit') +
+      '<div class="note">Daftar izin/sakit/DL yang diajukan karyawan lewat aplikasi. Untuk <b>mencatat izin manual</b>, ubah angka <b>Hari Izin</b> langsung di menu <b>Payroll</b>. Hari izin dipotong gaji pokok per hari kerja.</div>' +
       '<div class="filters"><div><label>Dari</label><input class="in" type="date" id="l1" value="' + LV.startDate + '"></div><div><label>Sampai</label><input class="in" type="date" id="l2" value="' + LV.endDate + '"></div>' +
       '<div><label>Unit Kerja</label><select class="in" id="l3">' + opts(m.locations.map(function (l) { return { v: l.id, l: l.name }; }), LV.workLocationId, 'Semua') + '</select></div>' +
       '<div><label>Jenis</label><select class="in" id="l4">' + opts([{ v: 'IZIN', l: 'Izin' }, { v: 'SAKIT', l: 'Sakit' }, { v: 'LAINNYA', l: 'Tidak masuk (lainnya)' }, { v: 'DL', l: 'Dinas Luar (DL)' }, { v: 'VOID', l: 'Void' }], LV.status, 'Semua') + '</select></div>' +
@@ -1741,21 +1806,6 @@ function loadLeave() {
     }), 'Tidak ada izin pada filter ini.') + countNote(r.total);
   });
 }
-function leaveForm() {
-  call('employeeList', { all: true, status: 'AKTIF' }).then(function (r) {
-    var t = todayWib();
-    modal({
-      title: 'Catat Izin / Sakit', submit: 'Simpan',
-      body: '<div class="fg"><label>Karyawan *</label><select class="in" name="employeeId" required><option value="">- Pilih karyawan -</option>' + r.rows.map(function (e) { return '<option value="' + esc(e.employeeId) + '">' + esc(e.employeeId + ' · ' + e.name) + '</option>'; }).join('') + '</select></div>' +
-        '<div class="fg"><label>Jenis *</label><select class="in" name="type">' + opts(LVT.map(function (x) { return { v: x[0], l: x[1] }; }), 'IZIN') + '</select></div>' +
-        '<div class="grid g2"><div class="fg"><label>Dari *</label><input class="in" type="date" name="dateFrom" value="' + t + '" required></div><div class="fg"><label>Sampai *</label><input class="in" type="date" name="dateTo" value="' + t + '" required></div></div>' +
-        '<div class="fg"><label>Alasan *</label><textarea class="in" name="reason" rows="3" maxlength="300" required></textarea></div>' +
-        '<div class="note w">Hari kerja pada rentang ini tetap dihitung tidak masuk (gaji pokok dipotong per hari kerja).</div>',
-      onSubmit: function (d) { return call('leaveSave', d).then(function (x) { toast(x.message, 'ok'); loadLeave(); }); }
-    });
-  }).catch(function (e) { toast(e.message, 'err'); });
-}
-
 PA.hol = function () {
   return call('holidayList', { year: HOL.y }).then(function (list) {
     $('#content').innerHTML = head('Hari Libur / Tanggal Merah', '<select class="in" id="hy2" style="width:auto">' + yearOpts(HOL.y) + '</select><button class="btn or" data-act="holNew">+ Tambah</button>') +
@@ -1794,12 +1844,34 @@ PA.pay = function () {
   return p.then(function (per) {
     PAY.start = per.periodStart; PAY.end = per.periodEnd; if (per.payDate) PAY.payDate = per.payDate;
     $('#content').innerHTML = head('Payroll') + (PAY.payDate ? '<div class="note">Periode default menampilkan gaji yang akan dibayarkan pada <b>' + esc(fmtDate(PAY.payDate)) + '</b>. Setelah tanggal itu lewat, otomatis pindah ke periode berikutnya (tagihan koperasi mulai kosong lagi).</div>' : '') +
-      '<div class="note w"><b>Rumus potongan.</b> BPJS JHT & JP = % dari Jumlah Penghasilan (gaji pokok + tunjangan tetap). Simpanan Wajib dan Iuran/Lainnya = nominal tetap (Pengaturan). Tagihan Waserda & Pinjaman = hasil impor koperasi periode ini. <b>Tidak Hadir</b> = hanya hari yang tercatat Izin/Sakit (gaji pokok ÷ hari kerja). <b>Telat / Tidak Absen</b> = % gaji pokok per hari: telat, lupa absen, lewat jam/tidak absen sama sekali (angka di Pengaturan); hari yang dicatat izin menggantikan potongan ini; hari DL tidak dipotong. Upah lembur = jam setara × (Gaji Pokok + Tunjangan) ÷ pembagi; SPL bermasalah baru dihitung setelah diterima Admin. Review oleh HR/Keuangan sebelum dipakai membayar.</div>' +
+      '<div class="note w"><b>Rumus potongan.</b> BPJS JHT & JP = % dari Jumlah Penghasilan (gaji pokok + tunjangan tetap). Simpanan Wajib dan Iuran/Lainnya = nominal tetap (Pengaturan). Tagihan Waserda & Pinjaman = hasil impor koperasi periode ini. <b>Tidak Hadir</b> = hanya hari yang tercatat Izin/Sakit (gaji pokok ÷ hari kerja). <b>Telat / Tidak Absen</b> = % gaji pokok per hari: telat, lupa absen, lewat jam/tidak absen sama sekali (angka di Pengaturan); hari yang dicatat izin menggantikan potongan ini; hari DL tidak dipotong. <b>Kolom Hari Izin bisa diedit langsung (kotak angka).</b> Upah lembur (maks. sesuai Pengaturan, bawaan Rp 2.000.000) = jam setara × (Gaji Pokok + Tunjangan) ÷ pembagi; SPL bermasalah baru dihitung setelah diterima Admin. Review oleh HR/Keuangan sebelum dipakai membayar.</div>' +
       '<div class="filters"><div><label>Periode Mulai</label><input class="in" type="date" id="p1" value="' + PAY.start + '"></div><div><label>Periode Akhir</label><input class="in" type="date" id="p2" value="' + PAY.end + '"></div>' +
-      '<button class="btn ghost" data-act="payPrev">Pratinjau</button><button class="btn ghost" data-act="paySaved">Lihat Tersimpan</button><button class="btn or" data-act="payGen">Generate & Simpan</button><button class="btn ghost" data-act="kopOpen">Tagihan Koperasi</button><button class="btn ghost" data-act="payAdj">Tunjangan / Potongan Manual</button><button class="btn ghost" data-act="payCsv">⬇ CSV</button><button class="btn ghost" data-act="slipAll">⬇ Slip PDF (semua)</button></div><div id="pl"><div class="card muted" style="text-align:center">Tekan "Pratinjau" untuk menghitung.</div></div>';
+      '<button class="btn ghost" data-act="payPrev">Pratinjau</button><button class="btn ghost" data-act="paySaved">Lihat Tersimpan</button><button class="btn or" data-act="payGen">Generate & Simpan</button><button class="btn ghost" data-act="kopOpen">Tagihan Koperasi</button><button class="btn ghost" data-act="payAdj">Tunjangan / Potongan Manual</button><button class="btn ghost" data-act="payCsv">⬇ CSV</button><button class="btn ghost" data-act="otReport">⬇ Laporan Lembur (Excel)</button><button class="btn ghost" data-act="slipAll">⬇ Slip PDF (semua)</button></div><div id="pl"><div class="card muted" style="text-align:center">Tekan "Pratinjau" untuk menghitung.</div></div>';
     ['p1', 'p2'].forEach(function (i) { $('#' + i).onchange = function () { PAY.start = $('#p1').value; PAY.end = $('#p2').value; }; });
   });
 };
+/* Hari Izin bisa diedit langsung di tabel Payroll (Admin). Kosongkan = kembali otomatis. */
+function izinCell(r) {
+  if (!can()) return '<td class="num">' + (r.absentDays || '-') + '</td>';
+  var ov = !!r.absentOverride, v = r.absentDays || 0;
+  return '<td class="num" style="white-space:nowrap"><span style="position:absolute;opacity:0;width:0;height:0;overflow:hidden">' + (v || '-') + '</span>' +
+    '<input type="number" class="in izin-in" min="0" max="31" step="0.5" inputmode="decimal" style="width:64px;padding:4px 6px;text-align:right' + (ov ? ';background:#FFF4D6;border-color:#E0A800' : '') + '" value="' + (v || '') + '" placeholder="0" data-id="' + esc(r.employeeId) + '" data-auto="' + (r.absentDaysAuto === undefined ? v : r.absentDaysAuto) + '" data-ov="' + (ov ? 1 : 0) + '" title="' + (ov ? 'Diubah manual (otomatis: ' + (r.absentDaysAuto || 0) + '). Kosongkan untuk kembali otomatis.' : 'Otomatis dari izin karyawan. Ketik angka untuk mengubah.') + '"></td>';
+}
+document.addEventListener('change', function (e) {
+  var t = e.target; if (!t || !t.classList || !t.classList.contains('izin-in')) return;
+  var raw = String(t.value).trim(), auto = Number(t.getAttribute('data-auto')), isOv = t.getAttribute('data-ov') === '1';
+  if (raw !== '' && (isNaN(Number(raw)) || Number(raw) < 0 || Number(raw) > 31)) { toast('Hari izin harus 0–31.', 'err'); t.value = ''; return; }
+  var days = raw === '' || (Number(raw) === auto && !isOv) ? '' : raw;   // sama dengan otomatis -> tidak perlu override
+  var pr = payParams(), tw = document.querySelector('#pl .tw'), sx = tw ? tw.scrollLeft : 0, sy = window.scrollY;
+  t.disabled = true;
+  call('absenceSet', { periodStart: pr.periodStart, periodEnd: pr.periodEnd, employeeId: t.getAttribute('data-id'), days: days }).then(function (x) {
+    return call('payrollPreview', pr).then(function (r) {
+      showPay(r.rows, 'Pratinjau (belum disimpan) — hari izin diubah, klik Generate & Simpan untuk menyimpan ke payroll');
+      var tw2 = document.querySelector('#pl .tw'); if (tw2) tw2.scrollLeft = sx; window.scrollTo(0, sy);
+      toast(x.message, 'ok');
+    });
+  }).catch(function (er) { toast(er.message, 'err'); t.disabled = false; });
+});
 function payWarn(rows) {
     var z = (rows || []).filter(function (x) { return x.salaryNote; });
     if (!z.length) return;
@@ -1816,9 +1888,9 @@ function showPay(rows, label) {
     table(['ID', 'Nama', 'Jabatan', '#Gaji Pokok', '#Tunjangan', '#Jam Lembur', '#Upah Lembur', '#Manual +', '#Bruto', '#BPJS JHT', '#BPJS JP', '#Simp. Wajib', '#Waserda', '#Pinjaman', '#Hari Izin', '#Pot. Izin', '#Telat / Tdk Absen', '#Iuran / Lain', '#Potongan', '#Bersih', ''], rows.map(function (r, i) {
       var legacy = r.jhtDeduction === undefined || r.jhtDeduction === null;
       var c = function (v) { return '<td class="num">' + (legacy ? '-' : (v ? fmtNum(v) : '-')) + '</td>'; };
-      return '<tr><td>' + esc(r.employeeId) + '</td><td>' + esc(r.employeeName) + '</td><td>' + esc(r.position) + '</td><td class="num">' + fmtNum(r.basicSalary) + '</td><td class="num">' + fmtNum(r.fixedAllowance) + '</td><td class="num">' + r.overtimeHours + '</td><td class="num">' + fmtNum(r.overtimePay) + '</td><td class="num">' + fmtNum(r.manualAllowanceTotal) + '</td><td class="num">' + fmtNum(r.grossPay) + '</td>' +
+      return '<tr><td>' + esc(r.employeeId) + '</td><td>' + esc(r.employeeName) + '</td><td>' + esc(r.position) + '</td><td class="num">' + fmtNum(r.basicSalary) + '</td><td class="num">' + fmtNum(r.fixedAllowance) + '</td><td class="num">' + r.overtimeHours + '</td><td class="num"' + (r.overtimeCapped ? ' style="background:#FFF4D6;font-weight:700" title="Kena batas maksimal upah lembur (seharusnya ' + fmtNum(r.overtimePayRaw) + ')"' : '') + '>' + fmtNum(r.overtimePay) + '</td><td class="num">' + fmtNum(r.manualAllowanceTotal) + '</td><td class="num">' + fmtNum(r.grossPay) + '</td>' +
         (legacy ? '<td class="num" colspan="2" title="Payroll lama: BPJS gabungan">' + fmtNum((r.bpjsKesehatan || 0) + (r.bpjsKetenagakerjaan || 0)) + '</td>' : c(r.jhtDeduction) + c(r.jpDeduction)) +
-        c(r.simpananWajib) + c(r.waserdaDeduction) + c(r.pinjamanDeduction) + '<td class="num">' + (r.absentDays || '-') + '</td><td class="num">' + (r.absenceDeduction ? fmtNum(r.absenceDeduction) : '-') + '</td>' + c(r.lateDeduction) + c(r.iuranLainnya) +
+        c(r.simpananWajib) + c(r.waserdaDeduction) + c(r.pinjamanDeduction) + izinCell(r) + '<td class="num">' + (r.absenceDeduction ? fmtNum(r.absenceDeduction) : '-') + '</td>' + c(r.lateDeduction) + c(r.iuranLainnya) +
         '<td class="num">' + fmtNum(r.totalDeduction) + '</td><td class="num"><b>' + fmtNum(r.netPay) + '</b></td><td><button class="btn ghost sm" data-act="slip" data-i="' + i + '">Slip</button></td></tr>';
     }));
 }
@@ -2053,7 +2125,7 @@ PA.set = function () {
       '<div class="note">Saat karyawan mengunggah SPL, sistem membaca <b>tanggal, hari, jam, nama, dan tanda tangan</b> lalu mencocokkannya dengan input. <b>Hijau</b> = sesuai (2 tanda tangan). <b>Kuning</b> = perlu dicek Admin. <b>Merah</b> = tidak sesuai, menunggu keputusan Admin (belum dihitung di gaji). <b>Tanpa tanda tangan sama sekali atau tidak terbaca = tidak bisa disimpan.</b> Hasil AI hanya peringatan; Admin yang memutuskan. Jika layanan AI gagal, SPL tetap tersimpan dan ditandai "belum diperiksa".<br>Kunci API Gemini <b>tidak diisi di sini</b>: simpan di Vercel &gt; Settings &gt; Environment Variables dengan nama <code>SSB_GEMINI_API_KEY</code>. Catatan: gambar SPL dikirim ke Google (Gemini); pada paket gratis Google dapat memakai data tersebut untuk meningkatkan produknya.</div>' +
       '<div class="grid g2">' + sw('Baca SPL otomatis', 'splAiEnabled') + f('Model Gemini', 'splAiModel') + '</div>' +
       '<div style="margin-top:8px"><button class="btn ghost" type="button" data-act="splAiTest">Uji koneksi Gemini</button> <span class="muted sm">(simpan pengaturan dulu, lalu uji)</span></div></div>' +
-      '<div class="card"><h3 style="color:var(--navy);margin-bottom:10px">Payroll</h3><div class="grid g2">' + f('Tanggal mulai periode gajian (1-28)', 'payrollPeriodStartDay', 'number', 'min="1" max="28"') + f('Tanggal gajian dibayarkan (1-28)', 'payDay', 'number', 'min="1" max="28"') + f('BPJS Ketenagakerjaan JHT (% Jumlah Penghasilan)', 'bpjsJhtPercent', 'number', 'step="0.01" min="0" max="100"') + f('BPJS Ketenagakerjaan JP (% Jumlah Penghasilan)', 'bpjsJpPercent', 'number', 'step="0.01" min="0" max="100"') + f('Simpanan Wajib Koperasi (Rp per payroll)', 'simpananWajib', 'number', 'min="0"') + f('Iuran / Lainnya (Rp per payroll)', 'iuranLainnya', 'number', 'min="0"') + f('PPh21 sederhana (% bruto, 0 = nonaktif)', 'pph21Percent', 'number', 'step="0.01" min="0"') + '</div></div>' +
+      '<div class="card"><h3 style="color:var(--navy);margin-bottom:10px">Payroll</h3><div class="grid g2">' + f('Tanggal mulai periode gajian (1-28)', 'payrollPeriodStartDay', 'number', 'min="1" max="28"') + f('Tanggal gajian dibayarkan (1-28)', 'payDay', 'number', 'min="1" max="28"') + f('BPJS Ketenagakerjaan JHT (% Jumlah Penghasilan)', 'bpjsJhtPercent', 'number', 'step="0.01" min="0" max="100"') + f('BPJS Ketenagakerjaan JP (% Jumlah Penghasilan)', 'bpjsJpPercent', 'number', 'step="0.01" min="0" max="100"') + f('Simpanan Wajib Koperasi (Rp per payroll)', 'simpananWajib', 'number', 'min="0"') + f('Iuran / Lainnya (Rp per payroll)', 'iuranLainnya', 'number', 'min="0"') + f('Batas maksimal upah lembur per orang (Rp, 0 = tanpa batas)', 'overtimeMaxPay', 'number', 'min="0"') + f('PPh21 sederhana (% bruto, 0 = nonaktif)', 'pph21Percent', 'number', 'step="0.01" min="0"') + '</div></div>' +
       '<div><button class="btn or" type="submit">Simpan Pengaturan</button></div></form>';
     renderTiers();
     $('#otMode').onchange = function () { $('#tierBox').classList.toggle('hide', $('#otMode').value === 'FLAT'); };
@@ -2089,6 +2161,181 @@ function loadAud() {
       return '<tr><td>' + esc(a.createdAt.slice(0, 10)) + ' ' + esc(fmtTime(a.createdAt)) + '</td><td>' + esc(a.userName) + '</td><td>' + esc(a.role) + '</td><td><span class="badge b-blue">' + esc(a.action) + '</span></td><td class="wrapc sm">' + esc(a.details) + '</td></tr>';
     }), 'Belum ada log.') + countNote(r.total);
   });
+}
+
+/* ---- Laporan Lembur untuk tagihan ke SDM kantor (Excel: Rekap per hari, Rincian, Tagihan) ---- */
+function otrGet(k, d) { try { var v = localStorage.getItem('ssb_otr_' + k); return v === null ? d : v; } catch (e) { return d; } }
+function otrSet(k, v) { try { localStorage.setItem('ssb_otr_' + k, v); } catch (e) {} }
+function otrModal() {
+  var pr = payParams();
+  modal({
+    title: 'Laporan Lembur (untuk tagihan ke SDM)', submit: 'Unduh Excel', cancel: 'Tutup',
+    body: '<div class="note o">Periode <b>' + esc(fmtDate(pr.periodStart)) + ' s.d. ' + esc(fmtDate(pr.periodEnd)) + '</b> (ikut kolom Periode di halaman Payroll). Hanya lembur yang sah (sama seperti yang dihitung payroll): tidak dibatalkan, dan SPL terlambat/double/tidak sesuai hanya jika sudah diterima Admin.</div>' +
+      '<p class="muted">File berisi 3 sheet: <b>Rekap</b> (jam setara per hari per karyawan + Grand Total), <b>Rincian</b> (tiap lembur: tanggal, jam mulai–selesai, uraian) dan <b>Tagihan</b> (JAM SETARA × NILAI = NOMINAL, lalu TOTAL dibatasi plafon).</p>' +
+      '<div class="note"><b>Jam setara</b> = jam lembur sudah dikali pengali (mis. 1,5x jam pertama, 2x berikutnya; hari libur/tanggal merah beda) sesuai <b>Pengaturan</b>, sama persis dengan payroll. Jam aktual dan pengalinya tetap terlihat di sheet Rincian.</div>' +
+      '<div class="note">Kolom <b>NILAI per jam</b> diisi otomatis per karyawan = (gaji pokok + tunjangan tetap) ÷ pembagi jam lembur (Pengaturan), sama dengan yang dipakai payroll. Jadi tiap orang bisa beda nilainya.</div>' +
+      '<div class="note">Plafon TOTAL per orang mengikuti <b>Batas maksimal upah lembur</b> di menu Pengaturan (saat ini dipakai di payroll juga; 0 = tanpa batas).</div>',
+    onSubmit: function (f) {
+      return Promise.all([call('overtimeReport', pr), loadXlsx()]).then(function (a) { return otrBuild(a[0], a[1], a[0].cap || 0); });
+    }
+  });
+}
+function otrBuild(r, X, cap) {
+  if (!r.rows.length) throw new Error('Tidak ada lembur sah pada periode ini.');
+  var lab = function (d) { return Number(d.slice(5, 7)) + '/' + Number(d.slice(8, 10)); };
+  var wb = X.utils.book_new(), n = r.dates.length;
+  // 1) Rekap
+  var rk = [['NIK KTP', 'NIK', 'NAMA'].concat(r.dates.map(lab), ['Grand Total (jam setara)'])];
+  r.rows.forEach(function (x) { rk.push([x.nik || '', x.employeeId, x.name].concat(r.dates.map(function (d) { return x.days[d] || null; }), [x.total])); });
+  var tot = ['', '', 'TOTAL'].concat(r.dates.map(function (d) { var s = 0; r.rows.forEach(function (x) { s += x.days[d] || 0; }); return s ? Math.round(s * 100) / 100 : null; }), [Math.round(r.rows.reduce(function (s, x) { return s + x.total; }, 0) * 100) / 100]);
+  rk.push(tot);
+  var w1 = X.utils.aoa_to_sheet(rk); w1['!cols'] = [{ wch: 18 }, { wch: 14 }, { wch: 30 }].concat(r.dates.map(function () { return { wch: 5 }; }), [{ wch: 11 }]); w1['!freeze'] = { xSplit: 3, ySplit: 1 };
+  X.utils.book_append_sheet(wb, w1, 'Rekap');
+  // 2) Rincian
+  var dt = [['Tanggal', 'NIK', 'NAMA', 'UNIT KERJA', 'Mulai', 'Selesai', 'Jam Aktual', 'Pengali', 'Jam Setara', 'Uraian', 'Status']];
+  r.detail.forEach(function (d) { dt.push([d.date, d.employeeId, d.name, d.unit, d.startTime, d.endTime, d.hours, d.mult, d.weighted, d.description, d.status]); });
+  var w2 = X.utils.aoa_to_sheet(dt); w2['!cols'] = [{ wch: 11 }, { wch: 14 }, { wch: 30 }, { wch: 18 }, { wch: 7 }, { wch: 7 }, { wch: 10 }, { wch: 8 }, { wch: 10 }, { wch: 40 }, { wch: 12 }];
+  X.utils.book_append_sheet(wb, w2, 'Rincian');
+  // 3) Tagihan (rumus Excel seperti file Anda: NOMINAL = ROUND(JAM*NILAI;0), TOTAL = dibatasi plafon)
+  var tg = [['NO', 'NIK', 'NAMA', 'UNIT KERJA', 'JAM SETARA', 'NILAI', 'NOMINAL', 'TOTAL']];
+  r.rows.forEach(function (x, i) { tg.push([i + 1, x.employeeId, String(x.name).toUpperCase(), String(x.unit || '').toUpperCase(), x.total, x.rate || 0, null, null]); });
+  var w3 = X.utils.aoa_to_sheet(tg);
+  r.rows.forEach(function (x, i) {
+    var row = i + 2, nom = Math.round(x.total * (x.rate || 0));
+    w3['G' + row] = { t: 'n', f: 'ROUND(E' + row + '*F' + row + ',0)', v: nom, z: '#,##0' };
+    w3['H' + row] = { t: 'n', f: cap ? 'MIN(G' + row + ',' + cap + ')' : 'G' + row, v: cap ? Math.min(nom, cap) : nom, z: '#,##0' };
+    w3['F' + row].z = '#,##0';
+  });
+  var last = r.rows.length + 1, gt = last + 1;
+  w3['D' + gt] = { t: 's', v: 'TOTAL' };
+  w3['E' + gt] = { t: 'n', f: 'SUM(E2:E' + last + ')', v: Math.round(r.rows.reduce(function (s, x) { return s + x.total; }, 0) * 100) / 100 };
+  var sn = 0, st = 0; r.rows.forEach(function (x) { var nm = Math.round(x.total * (x.rate || 0)); sn += nm; st += cap ? Math.min(nm, cap) : nm; });
+  w3['G' + gt] = { t: 'n', f: 'SUM(G2:G' + last + ')', v: sn, z: '#,##0' };
+  w3['H' + gt] = { t: 'n', f: 'SUM(H2:H' + last + ')', v: st, z: '#,##0' };
+  w3['!ref'] = 'A1:H' + gt; w3['!cols'] = [{ wch: 5 }, { wch: 14 }, { wch: 30 }, { wch: 18 }, { wch: 8 }, { wch: 10 }, { wch: 14 }, { wch: 14 }];
+  X.utils.book_append_sheet(wb, w3, 'Tagihan');
+  X.writeFile(wb, 'Lembur-SSB-' + r.period.periodStart + '_sd_' + r.period.periodEnd + '.xlsx');
+  toast('Laporan lembur diunduh (' + r.rows.length + ' karyawan).', 'ok');
+}
+
+/* ---- Backup & Restore (format xlsx = template: 1 sheet per tabel, baris 1 = nama kolom) ---- */
+var BK = { info: null, parsed: null, busy: false };
+function bkDate() { var d = new Date(), z = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + '_' + z(d.getHours()) + z(d.getMinutes()); }
+function bkProg(t) { var e = document.getElementById('bkprog'); if (e) e.textContent = t || ''; }
+/** Unduh seluruh data sebagai .xlsx. prefix = awalan nama file. */
+function bkMake(prefix, info) {
+  return loadXlsx().then(function (X) {
+    var wb = X.utils.book_new(), total = 0, chain = Promise.resolve();
+    info.tables.forEach(function (t) {
+      var data = [t.columns];
+      chain = chain.then(function () {
+        function step(off) {
+          bkProg('Mengambil ' + t.name + ' (' + off + '/' + t.count + ')…');
+          return call('backupTable', { name: t.name, offset: off, limit: info.chunk }).then(function (r) {
+            r.rows.forEach(function (row) { data.push(row.map(function (v, i) { return (v === '' || v === null) ? null : (t.types[i] === 'n' ? (isFinite(Number(v)) ? Number(v) : null) : v); })); });
+            if (off + r.rows.length < r.total && r.rows.length) return step(off + r.rows.length);
+          });
+        }
+        return step(0).then(function () { total += data.length - 1; X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(data), t.name); });
+      });
+    });
+    return chain.then(function () {
+      var meta = [['App', 'SSB MOBILE'], ['SchemaVersion', info.schemaVersion], ['DibuatPada', new Date().toISOString()], ['TotalBaris', total], ['Catatan', 'Sheet dengan awalan _ diabaikan saat restore/import. Foto & file (selfie, SPL) TIDAK termasuk.']];
+      X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(meta), '_Info');
+      var name = prefix + bkDate() + '.xlsx';
+      X.writeFile(wb, name);
+      return { name: name, total: total };
+    });
+  });
+}
+PA.backup = function () {
+  return call('backupInfo').then(function (info) {
+    BK.info = info; BK.parsed = null;
+    var last = info.lastBackup ? info.lastBackup.slice(0, 10) + ' ' + fmtTime(info.lastBackup) : 'belum pernah';
+    var old = !info.lastBackup || (Date.now() - new Date(info.lastBackup).getTime() > 7 * 864e5);
+    $('#content').innerHTML = head('Backup & Restore') +
+      '<div class="card"><h3>1. Backup data</h3><div class="note' + (old ? ' e' : '') + '">Backup terakhir: <b>' + esc(last) + '</b>' + (old ? ' — sudah lebih dari 7 hari, disarankan backup sekarang.' : '') + '</div>' +
+      '<p class="muted">Menghasilkan satu file <b>.xlsx</b> berisi ' + info.tables.length + ' sheet (satu per tabel) dengan format yang sama seperti template database. File ini berisi <b>hash sandi & data pribadi/gaji</b>, simpan di tempat aman. Foto selfie & file SPL tidak ikut.</p>' +
+      table(['Tabel', 'Jumlah baris'], info.tables.map(function (t) { return '<tr><td>' + esc(t.name) + '</td><td>' + t.count + '</td></tr>'; }), '') +
+      '<p><button class="btn" id="bkgo">Unduh Backup (.xlsx)</button></p></div>' +
+      '<div class="card"><h3>2. Restore dari file</h3><div class="note e"><b>Hati-hati.</b> Mode <b>Timpa</b> menghapus isi tabel terpilih lalu menggantinya dengan isi file. Sebelum restore, backup otomatis diunduh dulu.</div>' +
+      '<div class="fg"><label>File backup / template (.xlsx)</label><input class="in" type="file" id="bkfile" accept=".xlsx,.xls"></div><div id="bkprev"></div></div>' +
+      '<div class="muted" id="bkprog" style="margin-top:8px"></div>';
+    $('#bkgo').onclick = function () {
+      if (BK.busy) return; BK.busy = true; var b = this; b.disabled = true;
+      bkMake('SSB-MOBILE-backup-', BK.info).then(function (r) {
+        return call('backupDone', { summary: r.total + ' baris, ' + r.name }).then(function () { toast('Backup selesai: ' + r.name, 'ok'); bkProg(''); });
+      }).catch(function (e) { toast(e.message, 'err'); bkProg(''); }).then(function () { BK.busy = false; b.disabled = false; });
+    };
+    $('#bkfile').onchange = function () { bkParse(this.files[0]); };
+  });
+};
+function bkCell(t, v) {
+  if (v === null || v === undefined) return '';
+  if (t === 'n') { if (v === '') return ''; var n = Number(v); return isNaN(n) ? String(v) : n; }
+  if (t === 'b') { if (typeof v === 'boolean') return v; var x = String(v).trim().toLowerCase(); return x === 'true' || x === '1' || x === 'ya' || x === 'yes'; }
+  if (v instanceof Date) return v.toISOString();
+  return String(v);
+}
+function bkParse(file) {
+  var box = $('#bkprev'); if (!file) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="muted">Membaca file…</div>';
+  loadXlsx().then(function (X) {
+    return new Promise(function (res, rej) { var fr = new FileReader(); fr.onload = function () { res(fr.result); }; fr.onerror = function () { rej(new Error('File tidak dapat dibaca.')); }; fr.readAsArrayBuffer(file); }).then(function (buf) {
+      var wb = X.read(buf, { type: 'array' }), out = [], unknown = [];
+      wb.SheetNames.forEach(function (sn) {
+        var t = BK.info.tables.filter(function (x) { return x.name === sn.trim(); })[0];
+        if (!t) { if (sn.charAt(0) !== '_') unknown.push(sn); return; }
+        var aoa = X.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: true, defval: '', blankrows: false });
+        var hdr = (aoa[0] || []).map(function (h) { return String(h).trim().toLowerCase(); });
+        var idx = t.columns.map(function (c) { return hdr.indexOf(c.toLowerCase()); });
+        var missing = t.columns.filter(function (c, i) { return idx[i] < 0; });
+        var rows = aoa.slice(1).filter(function (r) { return String(r[idx[0]] === undefined ? '' : r[idx[0]]).trim() !== ''; }).map(function (r) {
+          return t.columns.map(function (c, i) { return bkCell(t.types[i], idx[i] < 0 ? '' : r[idx[i]]); });
+        });
+        out.push({ t: t, rows: rows, missing: missing, ok: idx[0] >= 0 });
+      });
+      BK.parsed = out;
+      if (!out.length) { box.innerHTML = '<div class="note e">Tidak ada sheet yang cocok dengan nama tabel aplikasi.</div>'; return; }
+      box.innerHTML = '<div class="grid g2"><div class="fg"><label>Mode</label><select class="in" id="bkmode"><option value="merge">Gabung — tambahkan baris yang ID-nya belum ada (aman)</option><option value="overwrite">Timpa — hapus isi tabel lalu ganti dengan isi file</option></select></div></div>' +
+        table(['Pakai', 'Tabel', 'Baris di file', 'Baris sekarang', 'Catatan'], out.map(function (o, i) {
+          return '<tr><td><input type="checkbox" class="bkck" data-i="' + i + '"' + (o.ok && o.rows.length ? ' checked' : ' disabled') + '></td><td>' + esc(o.t.name) + '</td><td>' + o.rows.length + '</td><td>' + o.t.count + '</td><td>' + (!o.ok ? '<span class="badge b-red">kolom ID tidak ada</span>' : (o.missing.length ? 'kolom kosong: ' + esc(o.missing.join(', ')) : 'OK')) + '</td></tr>';
+        }), '') + (unknown.length ? '<div class="muted">Sheet diabaikan: ' + esc(unknown.join(', ')) + '</div>' : '') +
+        '<div class="fg"><label>Ketik <b>RESTORE</b> untuk melanjutkan</label><input class="in" id="bkconf" autocomplete="off"></div><p><button class="btn" id="bkrun">Jalankan Restore</button></p>';
+      $('#bkrun').onclick = bkRun;
+    });
+  }).catch(function (e) { box.innerHTML = '<div class="note e">' + esc(e.message) + '</div>'; });
+}
+function bkRun() {
+  if (BK.busy) return;
+  var mode = $('#bkmode').value, sel = [].slice.call(document.querySelectorAll('.bkck:checked')).map(function (c) { return BK.parsed[+c.dataset.i]; });
+  if (!sel.length) return toast('Pilih minimal satu tabel.', 'err');
+  if ($('#bkconf').value.trim() !== 'RESTORE') return toast('Ketik RESTORE dulu untuk konfirmasi.', 'err');
+  if (mode === 'overwrite' && !confirm('Isi tabel terpilih akan DIHAPUS dan diganti isi file. Lanjutkan?')) return;
+  BK.busy = true; var b = $('#bkrun'); b.disabled = true;
+  var sum = [], CH = BK.info.chunk || 500;
+  bkMake('SSB-MOBILE-sebelum-restore-', BK.info).then(function () {
+    var chain = Promise.resolve();
+    sel.forEach(function (o) {
+      var parts = [], rows = o.rows;
+      if (o.t.name === 'Users' && mode === 'overwrite') parts = [rows]; else for (var i = 0; i < rows.length; i += CH) parts.push(rows.slice(i, i + CH));
+      if (mode === 'overwrite' && !parts.length) parts = [[]];
+      var added = 0, skipped = 0;
+      parts.forEach(function (pt, k) {
+        chain = chain.then(function () {
+          bkProg('Restore ' + o.t.name + ' (' + Math.min((k + 1) * CH, rows.length) + '/' + rows.length + ')…');
+          return call('restoreTable', { name: o.t.name, mode: mode, first: k === 0, last: k === parts.length - 1, rows: pt }).then(function (r) { added += r.added; skipped += r.skipped; });
+        });
+      });
+      chain = chain.then(function () { sum.push(o.t.name + ' +' + added + (skipped ? ' (lewat ' + skipped + ')' : '')); });
+    });
+    return chain;
+  }).then(function () {
+    return call('restoreDone', { mode: mode, summary: sum.join('; ') });
+  }).then(function () {
+    toast('Restore selesai. ' + sum.join(', '), 'ok'); bkProg('Selesai: ' + sum.join('; ')); S.meta = null;
+    BK.busy = false; return PA.backup().then(function () { bkProg('Selesai: ' + sum.join('; ')); });
+  }).catch(function (e) { toast(e.message, 'err'); bkProg('Gagal: ' + e.message + ' — backup otomatis sebelum restore sudah terunduh; pulihkan dari file itu bila perlu.'); BK.busy = false; b.disabled = false; });
 }
 
 /* ================= EVENT DELEGASI ================= */
@@ -2142,6 +2389,10 @@ var ACT = {
   goPending: function () { OT.status = 'MENUNGGU'; OT.startDate = (new Date().getFullYear() - 1) + '-01-01'; OT.endDate = monthBounds()[1]; OT.page = 1; go('ot'); },
   tierAdd: function (d) { var a = TIERS[d.k], last = a[a.length - 1]; a.push({ from: last.to, to: last.to + 1, mult: last.mult }); renderTiers(); },
   tierDel: function (d) { TIERS[d.k].splice(Number(d.i), 1); renderTiers(); },
+  otPickPending: function () { [].forEach.call(document.querySelectorAll('#ol .otck'), function (c) { var o = otRow(c.getAttribute('data-id')); c.checked = !!o && otNeedsDecision(o); }); var a = document.getElementById('otall'); if (a) a.checked = false; otBulkSync(); },
+  otBulkAccept: function () { otBulkRun('DITERIMA', 'Terima SPL', 'Lembur terpilih akan dihitung di gaji.', false, 'Terima semua'); },
+  otBulkReject: function () { otBulkRun('DITOLAK', 'Tolak SPL', 'Lembur terpilih tidak akan dihitung di gaji.', true, 'Tolak semua'); },
+  otBulkVoid: function () { otBulkRun('BATAL', 'Batalkan Lembur', 'Data lembur terpilih ditandai DIBATALKAN (tidak dihitung di gaji, tetap tercatat).', true, 'Batalkan semua'); },
   otAccept: function (d) { modal({ title: 'Terima SPL Terlambat', submit: 'Terima', body: '<div class="note o">Lembur ini akan <b>dihitung</b> di gaji.</div><div class="fg"><label>Catatan (opsional)</label><input class="in" name="note"></div>', onSubmit: function (f) { return call('overtimeDecide', { id: d.id, decision: 'DITERIMA', note: f.note }).then(function (r) { toast(r.message, 'ok'); loadOt(); }); } }); },
   otReject: function (d) { confirmReason('Tolak SPL Terlambat', 'Lembur ini tidak akan dihitung di gaji. Tuliskan alasan penolakan.', function (f) { return call('overtimeDecide', { id: d.id, decision: 'DITOLAK', note: f.reason }).then(function (r) { toast(r.message, 'ok'); loadOt(); }); }, true); },
   otCancelMine: function (d) { confirmReason('Batalkan Input Lembur', 'Input lembur ini akan dibatalkan dan dihapus dari riwayat Anda. Pembatalan tidak bisa diurungkan; untuk lembur yang benar, input ulang.', function () { return call('overtimeCancel', { id: d.id }).then(function (r) { toast(r.message, 'ok'); loadHist(); }); }); },
@@ -2158,7 +2409,6 @@ var ACT = {
   locNew: function () { locForm(null); },
   locEdit: function (d) { locForm(S.locs.filter(function (l) { return l.id === d.id; })[0]); },
   locDel: function (d) { confirmReason('Hapus Lokasi', 'Lokasi dihapus; karyawan di lokasi ini menjadi tanpa lokasi dan grade gaji lokasi ini ikut terhapus.', function () { return call('locationDelete', { id: d.id }).then(function (r) { toast(r.message, 'ok'); S.meta = null; PA.loc(); }); }); },
-  leaveNew: leaveForm,
   leaveVoid: function (d) { confirmReason('Void Izin', 'Catatan izin ini dibatalkan; hari tersebut kembali dihitung tidak masuk tanpa keterangan.', function (f) { return call('leaveVoid', { id: d.id, reason: f.reason }).then(function (r) { toast(r.message, 'ok'); loadLeave(); }); }, true); },
   leaveCancel: function (d) { call('leaveCancel', { id: d.id }).then(function (r) { toast(r.message, 'ok'); PE.leave(); }).catch(function (e) { toast(e.message, 'err'); }); },
   staffNew: function () { staffForm(null); },
@@ -2190,6 +2440,7 @@ var ACT = {
   gradeNew: function () { gradeForm(null); },
   gradeEdit: function (d) { gradeForm(S.grades.filter(function (g) { return g.id === d.id; })[0]); },
   gradeDel: function (d) { confirmReason('Hapus Grade', 'Hapus grade gaji ini?', function () { return call('gradeDelete', { id: d.id }).then(function (r) { toast(r.message, 'ok'); PA.grade(); }); }); },
+  otReport: function () { otrModal(); },
   payPrev: function () { call('payrollPreview', payParams()).then(function (r) { showPay(r.rows, 'Pratinjau (belum disimpan)'); payWarn(r.rows); }).catch(function (e) { toast(e.message, 'err'); }); },
   paySaved: function () { call('payrollSaved', payParams()).then(function (r) { if (!r.rows.length) { $('#pl').innerHTML = '<div class="note w">Belum ada payroll tersimpan untuk periode ini.</div>'; PAY.rows = null; return; } showPay(r.rows, 'Payroll tersimpan'); }).catch(function (e) { toast(e.message, 'err'); }); },
   payGen: function () { confirmReason('Generate Payroll', 'Hitung dan simpan payroll semua karyawan aktif untuk periode ini? Data yang sudah ada pada periode yang sama akan ditimpa.' + (PAY.end >= new Date().toISOString().slice(0, 10) ? ' Perhatian: periode ini belum berakhir, hari yang belum lewat tidak dihitung tidak hadir.' : ''), function () { return call('payrollGenerate', payParams()).then(function (r) { toast(r.message, 'ok'); showPay(r.rows, 'Payroll tersimpan'); }); }); },
