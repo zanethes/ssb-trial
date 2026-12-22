@@ -292,6 +292,19 @@ create table if not exists public."AuditLog" (
 create index if not exists "AuditLog_seq" on public."AuditLog" ("_seq");
 alter table public."AuditLog" enable row level security;
 
+create table if not exists public."IzinOverrides" (
+  "id" text primary key,
+  "employeeId" text,
+  "periodStart" text,
+  "periodEnd" text,
+  "days" double precision,
+  "updatedBy" text,
+  "updatedAt" text,
+  "_seq" bigserial
+);
+create index if not exists "IzinOverrides_seq" on public."IzinOverrides" ("_seq");
+alter table public."IzinOverrides" enable row level security;
+
 -- Tabel pendukung server (pengganti Script Properties, Cache, Lock, dan Drive)
 create table if not exists public."Props" ("key" text primary key, "value" text);
 create table if not exists public."Cache" ("key" text primary key, "value" text, "expires" bigint);
@@ -312,6 +325,7 @@ create index if not exists lv_date on public."Leaves" (("date" collate "C"));
 create index if not exists pay_period on public."Payrolls" ("periodStart");
 create index if not exists kop_period on public."Koperasi" ("periodStart");
 create index if not exists adj_period on public."Adjustments" ("periodStart");
+create index if not exists izo_period on public."IzinOverrides" ("periodStart");
 create index if not exists usr_name on public."Users" ((upper("username")));
 
 -- RLS aktif tanpa policy = data tidak bisa dibaca dari browser (anon key); hanya server (service_role) yang bisa mengakses.
